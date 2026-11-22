@@ -86,13 +86,28 @@ function toLatLng(a, b) {
   return x < 90 ? [x, y] : [y, x];
 }
 
+// 서울시 문화행사 전체 받기 (1,000건씩, 5페이지 병렬)
+async function fetchAllEvents(ms = 8000) {
+  const first = await getJSON(`http://openapi.seoul.go.kr:8088/${SEOUL}/json/culturalEventInfo/1/1000/`, {}, ms);
+  const total = (first.culturalEventInfo && first.culturalEventInfo.list_total_count) || 0;
+  let rows = (first.culturalEventInfo && first.culturalEventInfo.row) || [];
+  const pages = [];
+  for (let s = 1001; s <= total; s += 1000) pages.push(s);
+  for (let i = 0; i < pages.length; i += 5) {
+    const got = await Promise.all(pages.slice(i, i + 5).map(s =>
+      getJSON(`http://openapi.seoul.go.kr:8088/${SEOUL}/json/culturalEventInfo/${s}/${Math.min(s + 999, total)}/`, {}, ms)
+        .then(j => (j.culturalEventInfo && j.culturalEventInfo.row) || []).catch(() => [])));
+    got.forEach(r => { rows = rows.concat(r); });
+  }
+  return rows;
+}
+
 let seoulCache = { at: 0, rows: null };
 async function seoulEvents(region) {
   if (!SEOUL) return { near: [], fests: [] };
   let rows = seoulCache.rows;
   if (!rows || Date.now() - seoulCache.at > 20 * 60e3) {   // 20분 캐시
-    const j = await getJSON(`http://openapi.seoul.go.kr:8088/${SEOUL}/json/culturalEventInfo/1/1000/`, {}, 8000);
-    rows = (j.culturalEventInfo && j.culturalEventInfo.row) || [];
+    rows = await fetchAllEvents(8000);                       // 앞 1,000건만 보면 진행 중 행사를 놓쳐서 전체를 받음
     seoulCache = { at: Date.now(), rows };
   }
   const today = new Date(Date.now() + 9 * 3600e3).toISOString().slice(0, 10); // KST
@@ -323,6 +338,19 @@ module.exports = async (req, res) => {
       const o = CLAUDE ? await askClaude('{"ok":true} 이 JSON만 그대로 출력해.', 50, Date.now() + 25000) : await askGemini('{"ok":true} 이 JSON만 그대로 출력해.');
       return res.status(200).json({ ai: "성공", model: o.model, reply: o.data });
     } catch (e) { return res.status(200).json({ ai: "실패", error: String(e.message || e) }); }
+  }
+  // 분석용 원본 데이터 내보내기: /api/plan?export=events → 서울시 문화행사 전체를 CSV로 (키는 서버에만 있음)
+  if (req.method === "GET" && req.query && req.query.export === "events") {
+    if (!SEOUL) return res.status(503).json({ error: "SEOUL_API_KEY가 없어요" });
+    const F = ["CODENAME", "GUNAME", "TITLE", "DATE", "PLACE", "ORG_NAME", "USE_TRGT", "USE_FEE", "IS_FREE", "THEMECODE", "TICKET", "RGSTDATE", "STRTDATE", "END_DATE", "LAT", "LOT"];
+    const esc = v => { const t = String(v == null ? "" : v).replace(/\r?\n/g, " "); return /[",]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t; };
+    try {
+      const rows = await fetchAllEvents(15000);
+      const csv = "\ufeff" + F.join(",") + "\n" + rows.map(r => F.map(f => esc(r[f])).join(",")).join("\n");
+      res.setHeader("Content-Type", "text/csv; charset=utf-8");
+      res.setHeader("Content-Disposition", `attachment; filename="seoul_cultural_events_${new Date(Date.now() + 9 * 3600e3).toISOString().slice(0, 10)}.csv"`);
+      return res.status(200).send(csv);
+    } catch (e) { return res.status(500).json({ error: String(e.message || e) }); }
   }
   // 상태 확인: /api/plan
   if (req.method === "GET") {
